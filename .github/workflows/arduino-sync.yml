@@ -1,0 +1,64 @@
+name: Sync Arduino Cloud
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arduino-sync.yml']
+permissions:
+  contents: write
+concurrency:
+  group: arduino-synced
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'reyanshgugnani23/LFR-ncrypt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Copy only synced.ino when changed
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, urllib.request
+
+          source = "https://api2.arduino.cc/create/v2"
+          sketch = "bf8ab118-ae4d-442f-93ec-962b58db4d18"
+          target = "https://api.github.com/repos/reyanshgugnani23/LFR-ncrypt/contents/synced/synced.ino"
+
+          def request(url, headers=None, data=None):
+              req = urllib.request.Request(url, data=data, headers=headers or {})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+          def mirror():
+              info = request(f"{source}/sketches/byID/{sketch}")
+              if (info["id"] != sketch or info["name"] != "synced" or
+                  not info["is_public"] or not info["path"].endswith("/sketches_v2/synced")):
+                  raise ValueError("Unexpected Arduino sketch")
+              file = request(f"{source}/files/f/{info['path']}/synced.ino")
+              code = base64.b64decode(file["data"], validate=True)
+              text = code.decode("utf-8")
+              if not 0 < len(code) < 500000 or not all(
+                  re.search(r"\bvoid\s+" + fn + r"\s*\(", text) for fn in ("setup", "loop")
+              ):
+                  raise ValueError("Incomplete sketch. Keeping previous version.")
+              headers = {"Accept": "application/vnd.github+json"}
+              if os.getenv("GH_TOKEN"):
+                  headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+              old = request(target + "?ref=main", headers)
+              if base64.b64decode(old["content"]) == code:
+                  print("Already in sync", old["sha"])
+                  return
+              if not os.getenv("GH_TOKEN"):
+                  print("Dry run: sketch differs", len(code), "bytes")
+                  return
+              body = dict(branch="main", sha=old["sha"], content=file["data"],
+                          message="Sync synced.ino from Arduino Cloud")
+              result = request(target, headers, json.dumps(body).encode())
+              print("Updated", result["commit"]["html_url"])
+
+          if __name__ == "__main__":
+              mirror()
